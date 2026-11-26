@@ -26,6 +26,15 @@ body {
   color: var(--text);
 }
 
+/* `hidden` must win over component display rules (e.g. inline-flex labels). */
+[hidden] {
+  display: none !important;
+}
+
+.muted {
+  color: var(--muted);
+}
+
 .container {
   width: min(1200px, 92vw);
   margin: 0 auto;
@@ -42,6 +51,7 @@ body {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-top: 16px;
@@ -93,17 +103,140 @@ body {
   font-size: 0.85rem;
 }
 
-.panel {
-  margin-top: 16px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  background: rgba(255, 255, 255, 0.02);
+/* Card views: Content diff | Code diff | Final content, switched in place */
+.views {
+  margin-top: 4px;
 }
 
-.panel summary {
-  cursor: pointer;
+/* Sticks under the card nav while the reviewer scrolls through a long view */
+.view-bar {
+  position: sticky;
+  top: var(--nav-height, 0px);
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 6px 0 8px;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+}
+
+.view-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(127, 127, 127, 0.08);
+}
+
+.view-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85rem;
   font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.view-tab:hover {
+  color: var(--text);
+  background: rgba(127, 127, 127, 0.14);
+}
+
+.view-tab[aria-selected="true"] {
+  color: var(--text);
+  background: rgba(90, 162, 255, 0.2);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.item-jumps {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.item-jumps .chip:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.view-tab kbd,
+.item-jumps kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-family: "Cascadia Code", "Fira Code", Consolas, monospace;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.view-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-left: auto;
+}
+
+.view-panel:focus {
+  outline: none;
+}
+
+.view-panel:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+/* Small pill buttons (e.g. "Group by topic" in the nav) */
+.chip {
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.chip:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.chip-accent {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
+.chip-accent:hover {
+  color: white;
+  opacity: 0.9;
+}
+
+.btn:focus-visible,
+.chip:focus-visible,
+.view-tab:focus-visible,
+.rd-gap:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .rendered {
@@ -300,36 +433,37 @@ td.d2h-info {
   border: none;
 }
 
-/* Panel summary with inline toggle */
-.panel-summary-with-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-/* Diff view toggle */
-.diff-view-toggle {
-  margin-left: auto;
-  font-weight: normal;
-}
-
+/* Checkbox options next to the view tabs (Whole document, Per commit) */
 .toggle-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  padding: 3px 10px 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
   cursor: pointer;
   font-size: 0.8rem;
+  font-weight: 600;
   color: var(--muted);
+  white-space: nowrap;
+  user-select: none;
 }
 
 .toggle-label:hover {
   color: var(--text);
+  border-color: var(--accent);
+}
+
+.toggle-label:has(input:checked) {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(90, 162, 255, 0.12);
 }
 
 .toggle-label input[type="checkbox"] {
   width: 14px;
   height: 14px;
+  margin: 0;
   cursor: pointer;
   accent-color: var(--accent);
 }
@@ -354,11 +488,29 @@ td.d2h-info {
 }
 
 .commits-summary {
-  margin-top: 12px;
-  padding: 8px 12px;
+  padding: 6px 10px;
   background: rgba(90, 162, 255, 0.08);
   border-radius: 8px;
   font-size: 0.9rem;
+}
+
+.commits-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+
+.commits-range,
+.renamed-from,
+.commit-repeat {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.renamed-from em {
+  font-style: normal;
+  color: var(--text);
 }
 
 .commits-summary ul {
@@ -368,6 +520,17 @@ td.d2h-info {
 
 .commits-summary li {
   margin: 2px 0;
+}
+
+.more-commits > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin: 2px 0 0 20px;
+}
+
+.more-commits > ul {
+  margin-top: 2px;
 }
 
 .pill.author {
@@ -585,7 +748,6 @@ td.d2h-info {
 .rd-legend {
   display: inline-flex;
   gap: 10px;
-  margin-left: auto;
   font-size: 0.75rem;
   font-weight: normal;
   color: var(--muted);
@@ -616,10 +778,6 @@ td.d2h-info {
   background: #d29922;
 }
 
-.rd-legend + .toggle-label {
-  margin-left: 12px;
-}
-
 /* Button link styles */
 a.btn {
   text-decoration: none;
@@ -640,6 +798,8 @@ details.card {
   margin: 12px 0;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
   overflow: hidden;
+  /* clip (unlike hidden) lets the view tabs inside stick to the window */
+  overflow: clip;
 }
 
 details.card > summary {
@@ -653,37 +813,57 @@ details.card > summary {
   flex-wrap: nowrap;
 }
 
-details.card > summary::-webkit-details-marker {
+details.card > summary:focus-visible {
+  outline-offset: -2px;
+  border-radius: 10px;
+}
+
+details.card > summary::-webkit-details-marker,
+details.topic > summary::-webkit-details-marker {
   display: none;
 }
 
-details.card > summary::marker {
-  display: none;
+details.card > summary::marker,
+details.topic > summary::marker {
   content: "";
 }
 
+/* Single chevron shared by topic and card headers: right when closed, down when open */
 .collapse-indicator {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  min-width: 18px;
-  flex-shrink: 0;
-  border-radius: 3px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
   background: rgba(90, 162, 255, 0.12);
   color: var(--accent);
-  font-weight: bold;
-  transition: transform 0.15s ease;
+  transition: background-color 0.15s ease;
 }
 
 .collapse-indicator::before {
-  content: "▶";
-  font-size: 8px;
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform 0.15s ease;
 }
 
-details.card[open] .collapse-indicator::before {
-  content: "▼";
+details[open] > summary > .collapse-indicator::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+
+summary:hover > .collapse-indicator {
+  background: rgba(90, 162, 255, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapse-indicator,
+  .collapse-indicator::before {
+    transition: none;
+  }
 }
 
 .card-title {
@@ -745,9 +925,38 @@ details.card[open] .card-title {
 }
 
 .card-body {
-  padding: 12px 14px 14px 14px;
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 8px 14px 12px;
   border-top: 1px solid var(--border);
   overflow: hidden;
+  overflow: clip;
+}
+
+@media (min-width: 900px) {
+  .card-body {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    align-items: start;
+  }
+
+  .card-content {
+    grid-column: 1 / -1;
+  }
+}
+
+.commits-summary,
+.summary-section {
+  overflow-wrap: anywhere;
+}
+
+/* Placeholder while a card's diffs are fetched lazily */
+.card-loading {
+  margin: 12px 0 0 0;
+  padding: 24px 12px;
+  min-height: 160px;
+  color: var(--muted);
+  font-style: italic;
 }
 
 /* Commit hash styling */
@@ -763,22 +972,26 @@ details.card[open] .card-title {
 
 /* Summary section styling */
 .summary-section {
-  margin-top: 12px;
-  padding: 10px 12px;
+  padding: 6px 10px;
   background: rgba(90, 162, 255, 0.05);
   border-radius: 8px;
   border-left: 3px solid var(--accent);
 }
 
-.summary-section strong {
+.summary-section > strong {
   color: var(--accent);
   font-size: 0.85rem;
 }
 
 .summary-text {
-  margin: 6px 0 0 0;
+  margin: 0;
   color: var(--text);
   line-height: 1.5;
+}
+
+.summary-text,
+.summary-placeholder {
+  display: inline;
 }
 
 .summary-text.muted {
@@ -795,7 +1008,7 @@ details.card[open] {
 }
 
 /* Active card highlight */
-.card-active {
+details.card.card-active {
   box-shadow: 0 0 0 2px var(--accent), 0 10px 30px rgba(0, 0, 0, 0.12);
 }
 
@@ -808,8 +1021,9 @@ details.card[open] {
   padding: 12px 0;
   margin-bottom: 8px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 6px 12px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -828,10 +1042,204 @@ details.card[open] {
   font-size: 0.85rem;
 }
 
+.current-topic {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.topics-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.topics-spinner {
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: topics-spin 0.8s linear infinite;
+}
+
+@keyframes topics-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* Keyboard shortcut hints */
 .card-nav::after {
-  content: "j/k navigate • Enter toggle • Space toggle+next • D merge/split diff • W whole document";
+  content: "j/k card • J/K topic • Enter toggle • Space toggle+next • C code diff • F final • D per commit • W whole doc";
   margin-left: auto;
   font-size: 0.75rem;
   color: var(--muted);
+}
+
+/* Topic sections: related changes reviewed together */
+details.topic {
+  margin: 12px 0;
+}
+
+details.topic[open] {
+  margin-bottom: 24px;
+}
+
+details.topic > summary.topic-header {
+  list-style: none;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  cursor: pointer;
+  user-select: none;
+}
+
+details.topic > summary.topic-header:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--card));
+}
+
+.topic-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.topic-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: right;
+}
+
+.topic-meta strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.topic-stat + .topic-stat::before {
+  content: "·";
+  content: "·" / "";
+  margin: 0 6px;
+}
+
+/* The overview stays in the header so it is readable while the topic is collapsed */
+.topic-summary {
+  grid-column: 2 / -1;
+  max-width: 78ch;
+  margin: 2px 0 2px;
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: normal;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+details.topic:not([open]) .topic-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: var(--muted);
+}
+
+.topic-cards {
+  margin-left: 23px;
+  padding-left: 12px;
+  border-left: 2px solid rgba(90, 162, 255, 0.25);
+}
+
+.topics-note {
+  color: var(--muted);
+  font-style: italic;
+  font-size: 0.85rem;
+}
+
+@media (hover: none) {
+  .view-tab kbd,
+  .item-jumps kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .view-bar {
+    gap: 4px 8px;
+  }
+
+  .view-tabs {
+    display: flex;
+    width: 100%;
+  }
+
+  .view-tab {
+    flex: 1;
+    padding: 6px 8px;
+  }
+
+  .view-tab kbd,
+  .item-jumps kbd {
+    display: none;
+  }
+
+  .view-tools {
+    margin-left: 0;
+  }
+
+  details.card > summary {
+    flex-wrap: wrap;
+  }
+
+  .card-title {
+    flex: 1 1 0;
+  }
+
+  .meta-inline {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    padding-left: 32px;
+  }
+
+  details.topic > summary.topic-header {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+
+  .topic-meta {
+    grid-column: 2;
+    justify-content: flex-start;
+    gap: 2px 12px;
+    text-align: left;
+  }
+
+  .topic-stat + .topic-stat::before {
+    content: none;
+  }
+
+  .topic-summary {
+    font-size: 0.88rem;
+  }
+
+  .topic-cards {
+    margin-left: 6px;
+    padding-left: 8px;
+  }
 }

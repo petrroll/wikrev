@@ -1,6 +1,15 @@
-<details class="card" open>
+{% macro commit_line(line) -%}
+  <li>
+    <code class="commit-hash">{{ line.commit[:7] }}</code>{{ line.subject }}
+    {%- if line.count > 1 %} <span class="commit-repeat" title="{{ line.count }} commits with this message">×{{ line.count }}</span>{% endif %}
+  </li>
+{%- endmacro %}
+{% set group = change.group %}
+{% set commit_count = group.commits|length %}
+{% set lines = change.commit_lines %}
+<details class="card" open data-group-id="{{ group.group_id }}">
   <summary class="card-summary">
-    <span class="collapse-indicator"></span>
+    <span class="collapse-indicator" aria-hidden="true"></span>
     <h2 class="card-title">
       {% if change.wiki_url %}
         <a
@@ -16,40 +25,49 @@
       {% endif %}
     </h2>
     <span class="meta-inline">
-      <span class="pill author">{{ change.group.author }}</span>
-      <span class="pill date">{{ change.group.newest_date.strftime('%Y-%m-%d %H:%M') }}</span>
-      <span class="pill file">{{ change.group.file_path }}</span>
-      <span class="pill commits-count">{{ change.group.commits|length }} commit{% if change.group.commits|length > 1 %}s{% endif %}</span>
+      <span class="pill author">{{ group.author }}</span>
+      <span class="pill date">{{ group.newest_date.strftime('%Y-%m-%d %H:%M') }}</span>
+      <span class="pill file">{{ group.file_path }}</span>
+      <span class="pill commits-count">{{ commit_count }} commit{% if commit_count > 1 %}s{% endif %}</span>
     </span>
   </summary>
-  
+
   <div class="card-body">
     <div class="commits-summary">
-      {% if change.group.subjects|length > 1 %}
-        <strong>{{ change.group.subjects|length }} commits merged:</strong>
+      {% if commit_count == 1 %}
+        <div class="commits-heading">
+          <strong>Commit</strong>
+          <span><code class="commit-hash">{{ group.newest_commit[:7] }}</code>{{ group.subjects[0] }}</span>
+          {% if change.renamed_from %}<span class="renamed-from">renamed from <em>{{ change.renamed_from }}</em></span>{% endif %}
+        </div>
       {% else %}
-        <strong>Commit:</strong>
+        <div class="commits-heading">
+          <strong>{{ commit_count }} commits</strong>
+          <span class="commits-range">{{ group.oldest_date.strftime('%Y-%m-%d %H:%M') }} → {{ group.newest_date.strftime('%Y-%m-%d %H:%M') }}</span>
+          {% if change.renamed_from %}<span class="renamed-from">renamed from <em>{{ change.renamed_from }}</em></span>{% endif %}
+        </div>
+        <ul class="commit-lines">
+          {% for line in lines[:3] %}{{ commit_line(line) }}{% endfor %}
+        </ul>
+        {% if lines|length > 3 %}
+          <details class="more-commits">
+            <summary>{{ lines|length - 3 }} more commit message{% if lines|length - 3 > 1 %}s{% endif %}</summary>
+            <ul class="commit-lines">
+              {% for line in lines[3:] %}{{ commit_line(line) }}{% endfor %}
+            </ul>
+          </details>
+        {% endif %}
       {% endif %}
-      <ul>
-        {% for i in range(change.group.subjects|length) %}
-          <li>
-            <code class="commit-hash">{{ change.group.commits[i][:7] }}</code>
-            {{ change.group.subjects[i] }}
-          </li>
-        {% endfor %}
-      </ul>
     </div>
 
     <div class="summary-section">
       <strong>Summary:</strong>
       {% if enable_copilot %}
         {% if change.summary %}
-          <p class="summary-text">{{ change.summary }}</p>
+          <p class="summary-text">{{ change.summary | summary_html }}</p>
         {% else %}
           <div
-            hx-get="/summary/{{ change.summary_key | urlencode }}?weeks_back={{ weeks_back }}"
-            hx-trigger="load"
-            hx-swap="innerHTML"
+            data-summary-url="/summary/{{ group.group_id | urlencode }}?weeks_back={{ weeks_back }}"
             class="summary-placeholder"
           >Generating summary…</div>
         {% endif %}
@@ -58,42 +76,8 @@
       {% endif %}
     </div>
 
-    <pre class="diff-source" hidden>{{ change.diff_text }}</pre>
-    <pre class="diff-source-split" hidden>{{ change.split_diff_text }}</pre>
-
-    <details class="panel" open>
-      <summary class="panel-summary-with-toggle">
-        <span>Code diff</span>
-        <label class="toggle-label diff-view-toggle" onclick="event.stopPropagation()">
-          <input type="checkbox" class="diff-split-toggle" />
-          <span>Show separately</span>
-        </label>
-      </summary>
-      <div class="rendered diff2html diff-merged"></div>
-      <div class="rendered diff2html-split" hidden></div>
-    </details>
-
-    <details class="panel" open>
-      <summary class="panel-summary-with-toggle">
-        <span>Rendered diff</span>
-        <span class="rd-legend" aria-hidden="true">
-          <span class="rd-legend-item rd-legend-added">Added</span>
-          <span class="rd-legend-item rd-legend-removed">Removed</span>
-          <span class="rd-legend-item rd-legend-modified">Changed</span>
-        </span>
-        <label class="toggle-label" onclick="event.stopPropagation()">
-          <input type="checkbox" class="rd-whole-toggle" />
-          <span>Whole document</span>
-        </label>
-      </summary>
-      <article class="rendered markdown-body rich-diff js-rendered-markdown"></article>
-      <textarea class="js-rendered-markdown-source" hidden>{{ change.rendered_diff }}</textarea>
-    </details>
-
-    <details class="panel">
-      <summary>Final content</summary>
-      <article class="rendered markdown-body js-rendered-markdown"></article>
-      <textarea class="js-rendered-markdown-source" hidden>{{ change.rendered_final }}</textarea>
-    </details>
+    <div class="card-content" data-card-url="/card/{{ group.group_id | urlencode }}?weeks_back={{ weeks_back }}">
+      <p class="card-loading">Loading changes…</p>
+    </div>
   </div>
 </details>

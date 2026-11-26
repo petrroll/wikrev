@@ -1,6 +1,67 @@
+from datetime import datetime, timezone
 from unittest import TestCase
 
-from wikrev.app import _build_wiki_page_url, _render_inline_diff, _render_markdown
+from wikrev.app import (
+    _build_wiki_page_url,
+    _commit_lines,
+    _render_inline_diff,
+    _render_markdown,
+    _renamed_from,
+    _summary_html,
+    _summary_key,
+)
+from wikrev.git_changes import ChangeGroup
+
+
+def _group(commits: list[str], subjects: list[str], file_path: str = "Wiki/Page.md", base_path: str = "") -> ChangeGroup:
+    date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    return ChangeGroup(
+        group_id=f"{file_path}|{commits[0]}",
+        file_path=file_path,
+        author="Ada",
+        newest_commit=commits[0],
+        oldest_commit=commits[-1],
+        newest_date=date,
+        oldest_date=date,
+        subjects=subjects,
+        commits=commits,
+        base_path=base_path or file_path,
+        page_path=file_path,
+    )
+
+
+class CardHelperTests(TestCase):
+    def test_repeated_commit_messages_are_shown_once_with_a_count(self) -> None:
+        group = _group(["c4", "c3", "c2", "c1"], ["Update", "Fix typo", "Update", "Update"])
+
+        self.assertEqual(_commit_lines(group), [
+            {"commit": "c4", "subject": "Update", "count": 3},
+            {"commit": "c3", "subject": "Fix typo", "count": 1},
+        ])
+
+    def test_summary_key_covers_the_model_and_review_window_and_skips_old_prose(self) -> None:
+        single = _group(["c2"], ["Edit"])
+        longer = _group(["c2", "c1"], ["Edit", "Edit"])
+
+        self.assertNotEqual(_summary_key(single, "model-a"), "Wiki/Page.md|c2|c2")
+        self.assertNotEqual(_summary_key(longer, "model-a"), "net-v2:Wiki/Page.md|c2|c1")
+        self.assertNotEqual(_summary_key(single, "model-a"), _summary_key(longer, "model-a"))
+        self.assertNotEqual(_summary_key(longer, "model-a"), _summary_key(longer, "model-b"))
+
+    def test_summary_renders_emphasis_but_escapes_markup_inside_and_outside_it(self) -> None:
+        self.assertEqual(
+            _summary_html("Use **A & B** instead of **<old>**. Keep <new> and unmatched ** literal."),
+            "Use <strong>A &amp; B</strong> instead of <strong>&lt;old&gt;</strong>. "
+            "Keep &lt;new&gt; and unmatched ** literal.",
+        )
+
+    def test_renamed_from_shows_the_old_file_name_or_the_old_wiki_path(self) -> None:
+        def renamed_from(base_path: str) -> str | None:
+            return _renamed_from(_group(["c1"], ["Edit"], "Wiki/SOPs/New-name.md", base_path), "Wiki/")
+
+        self.assertIsNone(renamed_from(""))
+        self.assertEqual(renamed_from("Wiki/SOPs/Old%2Dname.md"), "Old-name.md")
+        self.assertEqual(renamed_from("Wiki/Drafts/Old-name.md"), "Drafts/Old name")
 
 
 class MarkdownRenderingTests(TestCase):
@@ -94,3 +155,28 @@ class RichDiffTests(TestCase):
 
         self.assertIn('<tr class="rd-row-added">', rendered)
         self.assertNotIn("rd-bar-added", rendered)
+
+    def test_cleared_cell_is_a_removal_unless_the_group_restored_its_starting_text(self) -> None:
+        assigned = "| Slot | Owner |\n|---|---|\n| dev | Ada |\n"
+        cleared = assigned.replace("Ada", "")
+        self.assertIn("<del>Ada</del>", self.render(assigned, cleared))
+        self.assertIn("No net content change", self.render(cleared, cleared))
+
+    def test_blank_lines_inside_an_html_table_do_not_split_changed_cells_from_the_table(self) -> None:
+        base = ("# Identifiers\n\n<table>\n<tr><td>Session\n\n<td>Valid while connected.\n\n"
+                "Expires after 24 hours.\n\n<tr><td>Other\n</table>\n\nOutside the table.")
+        rendered = self.render(base, base.replace("24 hours", "48 hours"))
+
+        table = rendered.split('<div class="rd-block rd-modified-table">', 1)[1].split("</div>", 1)[0]
+        self.assertIn("<table>", table)
+        self.assertIn("<del>24</del><ins>48</ins> hours", table)
+        self.assertIn("</table>", table)
+        self.assertNotIn("Outside the table", table)
+
+    def test_nested_table_and_commented_end_tag_do_not_end_the_outer_block(self) -> None:
+        base = ("<TABLE class='wiki'><tr><td><table><tr><td>A</table>\n"
+                "<!-- </table> -->\n\n<tr><td>Before\n</TABLE>")
+        rendered = self.render(base, base.replace("Before", "After"))
+
+        self.assertEqual(rendered.count('class="rd-block '), 1)
+        self.assertIn("<ins>After</ins>", rendered)

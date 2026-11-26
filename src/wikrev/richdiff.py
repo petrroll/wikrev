@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Callable, List, Optional, Sequence, Tuple
 
 RenderFn = Callable[[str], str]
@@ -28,6 +29,7 @@ _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(\s|$)")
 _LIST_RE = re.compile(r"^\s{0,3}([-*+]|\d{1,9}[.)])\s")
 _ORDERED_MARKER_RE = re.compile(r"^(\s{0,3})\d{1,9}([.)])")
 _REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*\S")
+_TABLE_START_RE = re.compile(r"^ {0,3}<table(?=[\s>/]|$)", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"<[^>]*>|&[#\w]+;|[\w'’-]+|\s+|[^\w\s<&]+|&")
 _VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "wbr", "col", "area", "source"}
 _TAG_NAME_RE = re.compile(r"^</?\s*([a-zA-Z][\w-]*)")
@@ -36,7 +38,7 @@ _TAG_NAME_RE = re.compile(r"^</?\s*([a-zA-Z][\w-]*)")
 @dataclass
 class _Block:
     source: str
-    kind: str  # heading | code | list | text
+    kind: str  # heading | code | list | table | text
     # Display number of an ordered list item, which is rendered on its own.
     ordinal: Optional[int] = None
 
@@ -86,6 +88,24 @@ def _split_list_items(lines: Sequence[str]) -> List[_Block]:
     return blocks
 
 
+class _TableBoundary(HTMLParser):
+    """Track nested HTML tables without counting tags in comments or attributes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.closed = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag == "table":
+            self.depth -= 1
+            self.closed = self.depth == 0
+
+
 def split_blocks(text: str) -> List[_Block]:
     """Split markdown into top-level blocks that render correctly on their own."""
     lines = (text or "").splitlines()
@@ -118,6 +138,19 @@ def split_blocks(text: str) -> List[_Block]:
                 if lines[i - 1].strip().startswith(marker):
                     break
             blocks.append(_Block("\n".join(fence_lines), "code"))
+            pending_blank = False
+            continue
+
+        if _TABLE_START_RE.match(line):
+            # A diff wrapper between <table> and its cells is invalid HTML.
+            # Browsers reparent it, sometimes under a hidden unchanged block.
+            flush()
+            start = i
+            table = _TableBoundary()
+            while i < len(lines) and not table.closed:
+                table.feed(lines[i] + "\n")
+                i += 1
+            blocks.append(_Block("\n".join(lines[start:i]), "table"))
             pending_blank = False
             continue
 
@@ -206,7 +239,7 @@ def _wrap_text_runs(tokens: Sequence[str], wrapper: str, keep_tags: bool) -> str
     return "".join(out)
 
 
-def inline_html_diff(old_html: str, new_html: str) -> str:
+def inline_html_diff(old_html: str, new_html: str, *, large_table: bool = False) -> str:
     """Merge two HTML fragments, marking word changes with <del>/<ins>.
 
     The new fragment's structure is always kept; removed markup is only
@@ -214,7 +247,7 @@ def inline_html_diff(old_html: str, new_html: str) -> str:
     """
     old_tokens = _tokenize(old_html)
     new_tokens = _tokenize(new_html)
-    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, old_tokens, new_tokens, autojunk=large_table)
     out: List[str] = []
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
@@ -232,7 +265,7 @@ def _similarity(old: _Block, new: _Block) -> float:
     if old.kind != new.kind or old.kind == "code":
         return 0.0
     old_words, new_words = old.key.split(), new.key.split()
-    matcher = difflib.SequenceMatcher(None, old_words, new_words, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, old_words, new_words, autojunk=old.kind == "table")
     if matcher.real_quick_ratio() < MODIFIED_THRESHOLD:
         return 0.0
     return matcher.ratio()
@@ -352,13 +385,15 @@ def render_rich_diff(base_text: Optional[str], head_text: Optional[str], render:
     """
     base = base_text or ""
     head = head_text or ""
+    if base == head:
+        return "<p><em>No net content change. The page text is the same before and after these edits.</em></p>"
     if not base.strip() and not head.strip():
         return "<p><em>No content available.</em></p>"
 
     ops = diff_blocks(base, head)
     changed = [index for index, (status, _, _) in enumerate(ops) if status != "equal"]
     if not changed:
-        return "<p><em>No rendered changes (whitespace or formatting only).</em></p>"
+        return "<p><em>No visible change in the rendered text. See Code diff for the source changes.</em></p>"
 
     visible = set(changed)
     for index in changed:
@@ -393,8 +428,12 @@ def render_rich_diff(base_text: Optional[str], head_text: Optional[str], render:
             body = inline_html_diff(
                 _render_block(old_block, old_refs, render),
                 _render_block(new_block, new_refs, render),
+                large_table=old_block.kind == "table",
             )
-            if "<table" in body:
+            if old_block.kind == "table":
+                # The browser resolves optional </td> and </tr> tags; mark its actual rows.
+                status = "modified-table"
+            elif "<table" in body:
                 # Rows carry their own edge marks; a block-wide bar would be misleading.
                 body = _mark_table_rows(body)
                 bar = "none"

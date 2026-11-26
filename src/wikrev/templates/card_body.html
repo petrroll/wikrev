@@ -1,0 +1,57 @@
+<pre class="diff-source" hidden>{{ diff_text }}</pre>
+<pre class="diff-source-split" hidden>{{ split_diff_text }}</pre>
+
+<div class="views">
+  {#- One view at a time, switched in place under the bar (ids are added by the page script). #}
+  <div class="view-bar">
+    <div class="view-tabs" role="tablist" aria-label="Change views">
+      <button type="button" class="view-tab" role="tab" data-view="content" aria-selected="true" title="The page with its changes highlighted">Content diff</button>
+      <button type="button" class="view-tab" role="tab" data-view="code" aria-selected="false" tabindex="-1" aria-keyshortcuts="C" title="The markdown source diff (C)">Code diff <kbd aria-hidden="true">C</kbd></button>
+      <button type="button" class="view-tab" role="tab" data-view="final" aria-selected="false" tabindex="-1" aria-keyshortcuts="F" title="The page as it is now (F)">Final content <kbd aria-hidden="true">F</kbd></button>
+    </div>
+    <div class="item-jumps" role="group" aria-label="Item navigation">
+      <button type="button" class="chip" data-item-jump="top" aria-keyshortcuts="T" title="Go to the top of this item (T)">Top <kbd aria-hidden="true">T</kbd></button>
+      <button type="button" class="chip" data-item-jump="end" aria-keyshortcuts="E" title="Go to the end of this item (E)">End <kbd aria-hidden="true">E</kbd></button>
+      <button type="button" class="chip" data-item-jump="next" aria-keyshortcuts="J" title="Go to the next item (j)">Next <kbd aria-hidden="true">j</kbd></button>
+    </div>
+    <div class="view-tools" data-view="content">
+      <span class="rd-legend" aria-hidden="true">
+        <span class="rd-legend-item rd-legend-added">Added</span>
+        <span class="rd-legend-item rd-legend-removed">Removed</span>
+        <span class="rd-legend-item rd-legend-modified">Changed</span>
+      </span>
+      <label class="toggle-label" title="Show the whole page, not just the changed parts (W)">
+        <input type="checkbox" class="rd-whole-toggle" aria-keyshortcuts="W" />
+        <span>Whole document</span>
+      </label>
+    </div>
+    <div class="view-tools" data-view="code" hidden>
+      <label class="toggle-label diff-view-toggle" title="Show each commit's diff separately (D)"{% if not has_per_commit %} hidden{% endif %}>
+        <input type="checkbox" class="diff-split-toggle" aria-keyshortcuts="D" />
+        <span>Per commit</span>
+      </label>
+    </div>
+  </div>
+
+  <section class="view-panel" data-view="content" role="tabpanel" tabindex="0">
+    <article class="rendered markdown-body rich-diff js-rendered-markdown"></article>
+    <textarea class="js-rendered-markdown-source" hidden>{{ rendered_diff }}</textarea>
+    {% if not diff_text and has_per_commit %}
+      <button type="button" class="chip js-show-commit-edits">Show per-commit edits</button>
+    {% endif %}
+  </section>
+
+  <section class="view-panel" data-view="code" role="tabpanel" tabindex="0" hidden>
+    <div class="rendered diff2html diff-merged"></div>
+    <div class="rendered diff2html-split" hidden></div>
+  </section>
+
+  <section class="view-panel" data-view="final" role="tabpanel" tabindex="0" hidden>
+    {% if rendered_final %}
+      <article class="rendered markdown-body js-final-markdown"></article>
+      <textarea class="js-final-markdown-source" hidden>{{ rendered_final }}</textarea>
+    {% else %}
+      <p class="rendered muted">The page has no content now (it was deleted or emptied).</p>
+    {% endif %}
+  </section>
+</div>

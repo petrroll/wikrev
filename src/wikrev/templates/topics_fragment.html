@@ -1,0 +1,4 @@
+{% if note %}<p class="topics-note">{{ note }}</p>{% endif %}
+{% for section in sections %}
+  {% include "topic_section.html" %}
+{% endfor %}

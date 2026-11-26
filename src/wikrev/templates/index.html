@@ -6,8 +6,16 @@
       <p>No changes found.</p>
     </div>
   {% else %}
-    {% for change in changes %}
-      {% include "change_card.html" %}
-    {% endfor %}
+    <div id="change-list">
+      {% if sections %}
+        {% for section in sections %}
+          {% include "topic_section.html" %}
+        {% endfor %}
+      {% else %}
+        {% for change in changes %}
+          {% include "change_card.html" %}
+        {% endfor %}
+      {% endif %}
+    </div>
   {% endif %}
 {% endblock %}

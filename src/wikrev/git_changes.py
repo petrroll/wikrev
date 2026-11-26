@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import quote, urlparse
@@ -17,6 +18,7 @@ GIT_PULL_TIMEOUT_SECONDS = 60.0
 # Independent read-only git commands are spawned in parallel; process startup
 # dominates their cost, so a handful of workers is a large win.
 GIT_MAX_WORKERS = 8
+COMMITS_PER_GIT_SHOW = 200
 
 _T = TypeVar("_T")
 _K = TypeVar("_K")
@@ -40,6 +42,7 @@ class CommitInfo:
     date: datetime
     subject: str
     files: List[str]
+    renames: Dict[str, str] = field(default_factory=dict)  # new path -> old path
 
 
 @dataclass
@@ -49,12 +52,13 @@ class ChangeEntry:
     date: datetime
     subject: str
     file_path: str
+    renamed_from: Optional[str] = None
 
 
 @dataclass
 class ChangeGroup:
     group_id: str
-    file_path: str
+    file_path: str  # Path at the newest commit of the group
     author: str
     newest_commit: str
     oldest_commit: str
@@ -62,6 +66,14 @@ class ChangeGroup:
     oldest_date: datetime
     subjects: List[str] = field(default_factory=list)
     commits: List[str] = field(default_factory=list)
+    commit_paths: List[str] = field(default_factory=list)  # Path at each commit
+    base_path: str = ""  # Path before the oldest commit, if the page was renamed since
+    page_path: str = ""  # Newest name of the page; shared by every author's group
+
+    @property
+    def paths(self) -> Tuple[str, ...]:
+        """Every name the page had within this group."""
+        return tuple(sorted({self.file_path, self.base_path or self.file_path, *self.commit_paths}))
 
 
 @dataclass
@@ -148,11 +160,23 @@ def _parse_log(output: str) -> List[CommitInfo]:
         subject = lines[i + 5].strip()
         i += 6
         files: List[str] = []
+        renames: Dict[str, str] = {}
         while i < len(lines) and lines[i] != "==COMMIT==":
-            if lines[i].strip():
-                files.append(lines[i].strip())
+            line = lines[i].strip()
             i += 1
-        commits.append(CommitInfo(commit, author, author_email, date, subject, files))
+            if not line:
+                continue
+            # --name-status: "M<TAB>path", or "R<score><TAB>old<TAB>new" for renames.
+            parts = line.split("\t")
+            if len(parts) == 1:
+                files.append(line)
+            elif parts[0][:1] in ("R", "C") and len(parts) >= 3:
+                files.append(parts[2])
+                if parts[0].startswith("R"):
+                    renames[parts[2]] = parts[1]
+            else:
+                files.append(parts[-1])
+        commits.append(CommitInfo(commit, author, author_email, date, subject, files, renames))
     return commits
 
 
@@ -226,7 +250,7 @@ def get_commits_since(repo_path: Path, since: datetime) -> List[CommitInfo]:
         [
             "log",
             f"--since={since_arg}",
-            "--name-only",
+            "--name-status",
             "--date=iso-strict",
             "--pretty=format:==COMMIT==%n%H%n%an%n%ae%n%ad%n%s",
         ],
@@ -312,32 +336,40 @@ def build_change_entries(commits: Iterable[CommitInfo], path_filters: Optional[L
                     date=commit.date,
                     subject=commit.subject,
                     file_path=file_path,
+                    renamed_from=commit.renames.get(file_path),
                 )
             )
     return entries
 
 
 def group_consecutive(entries: List[ChangeEntry]) -> List[ChangeGroup]:
-    """Group changes by author and file path.
-    
-    Changes to the same file by the same author are merged even if there are
-    commits to other files in between.
+    """Group changes by author and page.
+
+    All of one author's edits to a page within the review window form one
+    group, even with other commits in between and across page renames. Entries
+    arrive newest first, so a rename tells us what the page was called in the
+    older commits that follow; those are filed under the page's newest name.
     """
     groups: List[ChangeGroup] = []
-    # Track groups by (author, file_path) to merge non-consecutive changes per file
     group_index: dict[tuple[str, str], ChangeGroup] = {}
-    
+    newest_name: dict[str, str] = {}  # older path -> the page's newest path
+
     for entry in entries:
-        key = (entry.author, entry.file_path)
-        if key in group_index:
-            # Merge with existing group for this author+file
-            group = group_index[key]
+        page_path = newest_name.get(entry.file_path, entry.file_path)
+        if entry.renamed_from and entry.renamed_from != entry.file_path:
+            newest_name[entry.renamed_from] = page_path
+        base_path = entry.renamed_from or entry.file_path
+
+        key = (entry.author, page_path)
+        group = group_index.get(key)
+        if group is not None:
             group.oldest_commit = entry.commit
             group.oldest_date = entry.date
+            group.base_path = base_path
             group.subjects.append(entry.subject)
             group.commits.append(entry.commit)
+            group.commit_paths.append(entry.file_path)
         else:
-            # Create new group
             group = ChangeGroup(
                 group_id=f"{entry.file_path}|{entry.commit}",
                 file_path=entry.file_path,
@@ -348,6 +380,9 @@ def group_consecutive(entries: List[ChangeEntry]) -> List[ChangeGroup]:
                 oldest_date=entry.date,
                 subjects=[entry.subject],
                 commits=[entry.commit],
+                commit_paths=[entry.file_path],
+                base_path=base_path,
+                page_path=page_path,
             )
             groups.append(group)
             group_index[key] = group
@@ -368,8 +403,8 @@ def _empty_tree_sha(repo_path_str: str) -> str:
     return sha or EMPTY_TREE_SHA
 
 
-def _batch_resolve(cwd: Path, revs: Sequence[str]) -> Dict[str, Optional[str]]:
-    """Resolve many revisions with a single ``git cat-file --batch-check`` call."""
+def _batch_object_info(cwd: Path, revs: Sequence[str]) -> Dict[str, Tuple[str, int]]:
+    """Look up object IDs and byte sizes, omitting missing objects."""
     unique = [rev for rev in dict.fromkeys(revs) if rev and "\n" not in rev]
     if not unique:
         return {}
@@ -378,14 +413,12 @@ def _batch_resolve(cwd: Path, revs: Sequence[str]) -> Dict[str, Optional[str]]:
         cwd,
         input_bytes=("\n".join(unique) + "\n").encode("utf-8"),
     )
-    resolved: Dict[str, Optional[str]] = {}
+    resolved: Dict[str, Tuple[str, int]] = {}
     lines = stdout.decode("utf-8", "replace").splitlines()
     for rev, line in zip(unique, lines):
         parts = line.rsplit(" ", 2)
         if len(parts) == 3 and parts[2].isdigit():
-            resolved[rev] = parts[0]
-        else:
-            resolved[rev] = None
+            resolved[rev] = (parts[0], int(parts[2]))
     return resolved
 
 
@@ -419,6 +452,43 @@ def _batch_show_files(cwd: Path, specs: Sequence[str]) -> Dict[str, str]:
         pos += size + 1  # git appends a newline after each object payload
         contents[spec] = payload.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
     return contents
+
+
+def sample_page_changes(repo_path: Path, groups: Sequence[ChangeGroup]) -> Dict[str, str]:
+    """Short text samples for topic briefs, without building any full card diffs."""
+    cwd = _git_root(repo_path)
+    by_page: Dict[str, List[ChangeGroup]] = {}
+    for group in groups:
+        by_page.setdefault(group.page_path or group.file_path, []).append(group)
+    pairs = []
+    for page, edits in by_page.items():
+        newest = edits[0]  # Groups arrive newest first.
+        oldest = min(reversed(edits), key=lambda g: g.oldest_date)
+        pairs.append((page, f"{oldest.oldest_commit}^:{oldest.base_path or oldest.file_path}",
+                      f"{newest.newest_commit}:{newest.file_path}"))
+    sizes = _batch_object_info(cwd, [ref for _, base, head in pairs for ref in (base, head)])
+    # Missing blobs are expected for additions/deletions; oversize blobs must
+    # not be mistaken for missing ones. Cap each batch at 8 MiB of source.
+    pairs = [(p, b, h) for p, b, h in pairs
+             if all(sizes[ref][1] <= 512 * 1024 for ref in (b, h) if ref in sizes)]
+    samples = {}
+    for i in range(0, len(pairs), 8):
+        batch = pairs[i:i + 8]
+        contents = _batch_show_files(cwd, [ref for _, b, h in batch for ref in (b, h) if ref in sizes])
+        for path, base, head in batch:
+            before, after = (
+                dict.fromkeys(line.strip() for line in contents.get(ref, "").splitlines()
+                              if any(c.isalnum() for c in line))
+                for ref in (base, head)
+            )
+            parts = []
+            for label, src, other in (("Removed", before, after), ("Added", after, before)):
+                examples = list(islice((line[:120] for line in src if line not in other), 2))
+                if examples:
+                    parts.append(f"{label}: " + "; ".join(examples))
+            if parts:
+                samples[path] = " | ".join(parts)
+    return samples
 
 
 def _get_parent_or_empty_tree(repo_path: Path, commit: str) -> str:
@@ -479,7 +549,7 @@ def _resolve_base_refs(repo_path: Path, cwd: Path, groups: Sequence[ChangeGroup]
     """Resolve every group's base ref (parent of its oldest commit) in one git call."""
     parent_revs = [f"{group.oldest_commit}^" for group in groups]
     try:
-        resolved = _batch_resolve(cwd, parent_revs)
+        resolved = _batch_object_info(cwd, parent_revs)
     except (RuntimeError, OSError):
         resolved = {}
 
@@ -487,7 +557,7 @@ def _resolve_base_refs(repo_path: Path, cwd: Path, groups: Sequence[ChangeGroup]
     for group, rev in zip(groups, parent_revs):
         parent = resolved.get(rev)
         if parent:
-            base_refs.append(parent)
+            base_refs.append(parent[0])
         else:
             base_refs.append(_get_parent_or_empty_tree(repo_path, group.oldest_commit))
     return base_refs
@@ -495,65 +565,101 @@ def _resolve_base_refs(repo_path: Path, cwd: Path, groups: Sequence[ChangeGroup]
 
 def _batch_pair_diffs(cwd: Path, groups: Sequence[ChangeGroup], base_refs: Sequence[str]) -> Dict[int, str]:
     """Merged base->head diff per group, batching one git call per (base, head) pair."""
-    pair_files: Dict[Tuple[str, str], List[str]] = {}
-    for group, base_ref in zip(groups, base_refs):
-        pair_files.setdefault((base_ref, group.newest_commit), []).append(group.file_path)
+    # Renamed pages get a call of their own with both names in the pathspec and
+    # a low similarity threshold, so the old and new name pair up as a rename.
+    jobs: Dict[tuple, Tuple[str, str, List[str], bool]] = {}
+    group_jobs: List[tuple] = []
+    for index, (group, base_ref) in enumerate(zip(groups, base_refs)):
+        base_path = group.base_path or group.file_path
+        if base_path != group.file_path:
+            key: tuple = ("renamed", index)
+            jobs[key] = (base_ref, group.newest_commit, [base_path, group.file_path], True)
+        else:
+            key = ("pair", base_ref, group.newest_commit)
+            jobs.setdefault(key, (base_ref, group.newest_commit, [], False))[2].append(group.file_path)
+        group_jobs.append(key)
 
-    def diff_pair(pair: Tuple[str, str]) -> str:
-        base_ref, head_ref = pair
-        files = sorted(set(pair_files[pair]))
-        return _run_git(["diff", "--no-color", base_ref, head_ref, "--", *files], cwd)
+    def run_job(key: tuple) -> str:
+        base_ref, head_ref, paths, find_renames = jobs[key]
+        options = ["--find-renames=1%"] if find_renames else []
+        return _run_git(["-c", "core.quotePath=false", "diff", "--no-color", *options,
+                         base_ref, head_ref, "--", *sorted(set(paths))], cwd)
 
-    pair_output = _map_parallel(diff_pair, list(pair_files))
+    job_output = _map_parallel(run_job, list(jobs))
 
     diffs: Dict[int, str] = {}
-    missing: List[int] = []
-    for index, (group, base_ref) in enumerate(zip(groups, base_refs)):
-        text = _extract_file_diff(pair_output[(base_ref, group.newest_commit)], group.file_path)
-        diffs[index] = text
-        if not text.strip():
-            missing.append(index)
-
-    # Fallback: patch straight from the head commit (handles merge commits)
-    def head_patch(index: int) -> str:
-        group = groups[index]
-        return _run_git(
-            ["show", "--no-color", "--format=", "--patch", group.newest_commit, "--", group.file_path],
-            cwd,
-        )
-
-    diffs.update(_map_parallel(head_patch, missing))
+    for index, group in enumerate(groups):
+        key = group_jobs[index]
+        _, _, paths, renamed = jobs[key]
+        patch = job_output[key]
+        # An empty base-to-head patch is valid: later commits may undo earlier ones.
+        diffs[index] = patch if renamed or len(paths) == 1 else _extract_file_diff(patch, group.file_path)
     return diffs
 
 
+_COMMIT_MARKER = "==WIKREV-COMMIT=="
+
+
+def _split_commit_patches(output: str) -> Dict[str, str]:
+    """Split ``git show --format=<marker>%H`` output into per-commit patch text."""
+    patches: Dict[str, List[str]] = {}
+    current: Optional[List[str]] = None
+    for line in output.splitlines(keepends=True):
+        if line.startswith(_COMMIT_MARKER):
+            commit = line[len(_COMMIT_MARKER):].strip()
+            # `-m` repeats the header once per parent of a merge commit.
+            current = patches.setdefault(commit, [])
+        elif current is not None:
+            current.append(line)
+    return {commit: "".join(lines) for commit, lines in patches.items()}
+
+
 def _batch_commit_patches(cwd: Path, groups: Sequence[ChangeGroup]) -> Dict[int, str]:
-    """Per-commit patches for multi-commit groups, batching one git call per commit."""
-    files_by_commit: Dict[str, set] = {}
+    """Per-commit patches for multi-commit groups, one ``git show`` per page.
+
+    Each call is limited to one page's names (more than one if it was renamed)
+    so rename detection behaves exactly as when showing the commits one by one.
+    """
+    commits_by_page: Dict[Tuple[str, ...], Dict[str, None]] = {}
     for group in groups:
         if len(group.commits) <= 1:
             continue
-        for commit in group.commits:
-            files_by_commit.setdefault(commit, set()).add(group.file_path)
+        commits_by_page.setdefault(group.paths, {}).update(dict.fromkeys(group.commits))
 
-    def commit_patch(commit: str) -> str:
-        files = sorted(files_by_commit[commit])
-        return _run_git(
-            ["show", "-m", "--no-color", "--format=", "--patch", commit, "--", *files], cwd
+    # Chunked to stay well under the Windows command-line length limit.
+    jobs: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = []
+    for paths, commits in commits_by_page.items():
+        commit_list = list(commits)
+        for i in range(0, len(commit_list), COMMITS_PER_GIT_SHOW):
+            jobs.append((paths, tuple(commit_list[i:i + COMMITS_PER_GIT_SHOW])))
+
+    def show_chunk(job: Tuple[Tuple[str, ...], Tuple[str, ...]]) -> Dict[str, str]:
+        paths, chunk = job
+        output = _run_git(
+            [
+                "show", "-m", "--no-color", f"--format={_COMMIT_MARKER}%H", "--patch",
+                *chunk, "--", *paths,
+            ],
+            cwd,
         )
+        return _split_commit_patches(output)
 
-    commit_patches = _map_parallel(commit_patch, list(files_by_commit))
+    patches_by_page: Dict[Tuple[str, ...], Dict[str, str]] = {}
+    for (paths, _), patches in _map_parallel(show_chunk, jobs).items():
+        patches_by_page.setdefault(paths, {}).update(patches)
 
     split_diffs: Dict[int, str] = {}
     for index, group in enumerate(groups):
         if len(group.commits) <= 1:
             continue
+        commit_patches = patches_by_page.get(group.paths, {})
+        commit_paths = group.commit_paths or [group.file_path] * len(group.commits)
         patches = [
-            _extract_file_diff(commit_patches.get(commit, ""), group.file_path)
-            for commit in group.commits
+            _extract_file_diff(commit_patches.get(commit, ""), path)
+            for commit, path in zip(group.commits, commit_paths)
         ]
         split_diffs[index] = "\n".join(p for p in patches if p.strip())
     return split_diffs
-
 
 def get_change_details(repo_path: Path, groups: Iterable[ChangeGroup]) -> List[ChangeDetail]:
     group_list = list(groups)
@@ -564,24 +670,31 @@ def get_change_details(repo_path: Path, groups: Iterable[ChangeGroup]) -> List[C
     cwd = _git_root(repo_path)
     base_refs = _resolve_base_refs(repo_path, cwd, group_list)
 
-    content_specs: List[str] = []
-    for group, base_ref in zip(group_list, base_refs):
-        content_specs.append(f"{base_ref}:{group.file_path}")
-        content_specs.append(f"{group.newest_commit}:{group.file_path}")
-    contents = _batch_show_files(cwd, content_specs)
+    base_specs = [
+        f"{base_ref}:{group.base_path or group.file_path}"
+        for group, base_ref in zip(group_list, base_refs)
+    ]
+    head_specs = [f"{group.newest_commit}:{group.file_path}" for group in group_list]
 
-    merged_diffs = _batch_pair_diffs(cwd, group_list, base_refs)
-    split_diffs = _batch_commit_patches(cwd, group_list)
+    # These three lookups don't depend on each other; git startup dominates their
+    # cost, so running them side by side cuts the latency of a lazily loaded card.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        contents_job = pool.submit(_batch_show_files, cwd, [*base_specs, *head_specs])
+        merged_job = pool.submit(_batch_pair_diffs, cwd, group_list, base_refs)
+        split_job = pool.submit(_batch_commit_patches, cwd, group_list)
+        contents = contents_job.result()
+        merged_diffs = merged_job.result()
+        split_diffs = split_job.result()
 
     details: List[ChangeDetail] = []
-    for index, (group, base_ref) in enumerate(zip(group_list, base_refs)):
+    for index, group in enumerate(group_list):
         merged_diff_text = merged_diffs.get(index, "")
         details.append(ChangeDetail(
             group=group,
             diff_text=merged_diff_text,
             # Single-commit groups have nothing to split apart.
             split_diff_text=split_diffs.get(index, merged_diff_text),
-            base_content=contents.get(f"{base_ref}:{group.file_path}", ""),
-            head_content=contents.get(f"{group.newest_commit}:{group.file_path}", ""),
+            base_content=contents.get(base_specs[index], ""),
+            head_content=contents.get(head_specs[index], ""),
         ))
     return details

@@ -24,6 +24,8 @@ class AppConfig:
     wiki_base_url: Optional[str]
     enable_copilot: bool
     copilot_model: str
+    copilot_topic_model: str
+    group_by_topic: bool
     default_weekday: str
     default_time: str
     path_filters: List[str]  # Glob patterns; prefix with ! to negate (include)
@@ -34,13 +36,16 @@ class AppConfig:
 WIKREV_DIR = Path.cwd() / ".wikrev"
 CONFIG_PATH = WIKREV_DIR / "config.json"
 
-DEFAULT_COPILOT_MODEL = "claude-haiku-4.5"
+DEFAULT_COPILOT_MODEL = "claude-haiku-5.5"
+DEFAULT_COPILOT_TOPIC_MODEL = "claude-sonnet-5.5"
 
 DEFAULT_CONFIG = {
     "repo_path": ".",
     "wiki_base_url": None,
     "enable_copilot": True,
     "copilot_model": DEFAULT_COPILOT_MODEL,
+    "copilot_topic_model": DEFAULT_COPILOT_TOPIC_MODEL,
+    "group_by_topic": True,
     "default_weekday": "tuesday",
     "default_time": "15:00",
     "path_filters": [],
@@ -99,6 +104,8 @@ def load_config(path: Path = CONFIG_PATH) -> AppConfig:
         wiki_base_url=str(raw["wiki_base_url"]).rstrip("/") if raw.get("wiki_base_url") else None,
         enable_copilot=bool(raw.get("enable_copilot", True)),
         copilot_model=str(raw.get("copilot_model", DEFAULT_COPILOT_MODEL)),
+        copilot_topic_model=str(raw.get("copilot_topic_model", DEFAULT_COPILOT_TOPIC_MODEL)),
+        group_by_topic=bool(raw.get("group_by_topic", True)),
         default_weekday=str(raw.get("default_weekday", "tuesday")),
         default_time=str(raw.get("default_time", "15:00")),
         path_filters=list(raw.get("path_filters", raw.get("excluded_folders", []))),
@@ -118,4 +125,10 @@ def save_sort_order(value: str, path: Path = CONFIG_PATH) -> None:
         raise ValueError(f"Invalid sort_order: {value}")
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["sort_order"] = value
+    path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+
+def save_group_by_topic(value: bool, path: Path = CONFIG_PATH) -> None:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["group_by_topic"] = bool(value)
     path.write_text(json.dumps(raw, indent=2), encoding="utf-8")

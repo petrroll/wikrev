@@ -10,7 +10,7 @@ dependencies = [
     "jinja2>=3.1.4",
     "markdown>=3.6",
     "pydantic>=2.7.0",
-    "github-copilot-sdk>=0.1.32",
+    "microsoft-copilot-sdk>=2.0.0rc2",
 ]
 
 [project.scripts]

@@ -4,10 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>WikRev - Wiki Reviewer</title>
-  <link rel="stylesheet" href="/static/styles.css" />
-  <link rel="stylesheet" href="https://unpkg.com/diff2html@3.4.56/bundles/css/diff2html.min.css" />
-  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
-  <script src="https://unpkg.com/diff2html@3.4.56/bundles/js/diff2html.min.js"></script>
+  <link rel="stylesheet" href="/static/styles.css?v={{ style_version }}" />
 </head>
 <body>
   <header class="header">
@@ -29,6 +26,11 @@
             {% if sort_order == "newest_first" %}↓ Newest First{% else %}↑ Oldest First{% endif %}
           </button>
         </form>
+        <form method="post" action="/toggle-topic-grouping?weeks_back={{ weeks_back or 0 }}">
+          <button class="btn btn-secondary" type="submit" title="Switch between grouping changes by topic and one chronological list">
+            {% if group_by_topic %}▤ By Topic{% else %}☰ Chronological{% endif %}
+          </button>
+        </form>
         <a href="/?weeks_back={{ (weeks_back or 0) + 1 }}" class="btn btn-secondary">← Older</a>
         {% if weeks_back and weeks_back > 0 %}
         <a href="/?weeks_back={{ weeks_back - 1 }}" class="btn btn-secondary">Newer →</a>
@@ -43,160 +45,510 @@
       <button class="btn btn-nav" id="prev-card" title="Previous (Page Up / k)">k Prev</button>
       <button class="btn btn-nav" id="collapse-all" title="Collapse all cards">Collapse All</button>
       <button class="btn btn-nav" id="expand-all" title="Expand all cards">Expand All</button>
+      <span class="current-topic" id="current-topic" hidden></span>
+      {% if topics_pending %}
+      <span class="topics-status" id="topics-status" role="status" data-topics-url="/topics?weeks_back={{ weeks_back or 0 }}">
+        <span class="topics-spinner" aria-hidden="true"></span>
+        <span>Grouping by topic…</span>
+      </span>
+      {% endif %}
     </nav>
     {% block content %}{% endblock %}
   </main>
   <script type="module">
-    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.16.0/+esm";
+    const isDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
 
-    document.addEventListener("DOMContentLoaded", () => {
-      document.querySelectorAll(".js-rendered-markdown").forEach((container) => {
-        const source = container.nextElementSibling;
-        if (!(source instanceof HTMLTextAreaElement)) {
-          return;
-        }
+    // Third-party renderers are loaded on first use so they never hold up the page.
+    let mermaidPromise = null;
 
-        container.innerHTML = source.value;
+    function loadMermaid() {
+      mermaidPromise ??= import("https://cdn.jsdelivr.net/npm/mermaid@11.16.0/+esm")
+        .then(({ default: mermaid }) => {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            theme: isDark ? "dark" : "default",
+          });
+          return mermaid;
+        })
+        .catch((error) => {
+          mermaidPromise = null;
+          throw error;
+        });
+      return mermaidPromise;
+    }
+
+    let diff2htmlPromise = null;
+    let diff2htmlStylesAdded = false;
+
+    function loadDiff2Html() {
+      if (!diff2htmlStylesAdded) {
+        const styles = document.createElement("link");
+        styles.rel = "stylesheet";
+        styles.href = "https://unpkg.com/diff2html@3.4.56/bundles/css/diff2html.min.css";
+        document.head.append(styles);
+        diff2htmlStylesAdded = true;
+      }
+      diff2htmlPromise ??= new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://unpkg.com/diff2html@3.4.56/bundles/js/diff2html.min.js";
+        script.onload = () => resolve(window.Diff2Html);
+        script.onerror = () => {
+          script.remove();
+          diff2htmlPromise = null;
+          reject(new Error("Couldn't load the diff viewer"));
+        };
+        document.head.append(script);
       });
+      return diff2htmlPromise;
+    }
 
-      const mermaidNodes = [];
-      document.querySelectorAll(".js-rendered-markdown code.language-mermaid").forEach((code) => {
+    // Warm the cache so the first "Code diff" opens instantly.
+    window.addEventListener("load", () => {
+      setTimeout(() => loadDiff2Html().catch(() => {}), 2000);
+    });
+
+    // Diagrams drawn while hidden (collapsed card, unchanged blocks outside the
+    // diff) come out garbled, so each one waits until it's visible.
+    function prepareMermaid(root) {
+      root.querySelectorAll(".js-rendered-markdown code.language-mermaid").forEach((code) => {
         const pre = code.closest("pre");
         if (!pre) return;
 
         const diagram = document.createElement("div");
-        diagram.className = "mermaid";
+        diagram.className = "mermaid mermaid-pending";
         diagram.textContent = code.textContent;
         pre.replaceWith(diagram);
-        mermaidNodes.push(diagram);
       });
+      renderVisibleMermaid(root);
+    }
 
-      if (mermaidNodes.length > 0) {
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: "strict",
-          theme: window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "default",
+    function renderVisibleMermaid(root) {
+      const nodes = Array.from(root.querySelectorAll(".mermaid-pending"))
+        .filter((node) => node.getClientRects().length > 0);
+      if (nodes.length === 0) return;
+      nodes.forEach((node) => node.classList.remove("mermaid-pending"));
+      loadMermaid()
+        .then((mermaid) => mermaid.run({ nodes })
+          .catch((error) => console.error("Failed to render Mermaid diagram", error)))
+        .catch((error) => {
+          nodes.forEach((node) => node.classList.add("mermaid-pending"));
+          console.error("Couldn't load Mermaid", error);
         });
-        mermaid.run({ nodes: mermaidNodes }).catch((error) => {
-          console.error("Failed to render Mermaid diagram", error);
-        });
+    }
+
+    function fillFromSource(container) {
+      const source = container.nextElementSibling;
+      if (source instanceof HTMLTextAreaElement) {
+        container.innerHTML = source.value;
+        source.remove();
+      }
+    }
+
+    function stickyTop() {
+      return document.getElementById("card-nav")?.offsetHeight ?? 0;
+    }
+
+    // Applies a layout change while keeping `anchor` at the same spot on screen
+    // (or moving it to `top`, if given).
+    function holdInPlace(anchor, change, top) {
+      const before = anchor?.isConnected ? anchor.getBoundingClientRect().top : null;
+      const root = document.documentElement;
+      root.style.overflowAnchor = "none"; // this correction replaces the browser's own
+      change();
+      if (before !== null && anchor.getClientRects().length > 0) {
+        const shift = anchor.getBoundingClientRect().top - (top ?? before);
+        if (Math.abs(shift) >= 1) window.scrollBy(0, shift);
+      }
+      requestAnimationFrame(() => requestAnimationFrame(() => { root.style.overflowAnchor = ""; }));
+    }
+
+    // Content diff: changed parts (with some context) vs. the whole document
+    function initRichDiff(content) {
+      const article = content.querySelector(".rich-diff");
+      const toggle = content.querySelector(".rd-whole-toggle");
+      if (!article || !toggle) return;
+      for (const table of article.querySelectorAll(".rd-modified-table > table")) {
+        const rows = Array.from(table.rows);
+        const changed = rows.filter(row => row.querySelector("ins, del"));
+        for (const row of changed) {
+          const kind = row.querySelector("ins") ? (row.querySelector("del") ? "changed" : "added") : "removed";
+          row.classList.add(`rd-row-${kind}`);
+        }
+        // Keep the full grid when a cell spans rows; hiding one could mislabel a value.
+        if (changed.length && !table.querySelector("[rowspan]")) {
+          for (const row of rows) {
+            if (row.parentElement.tagName === "TBODY" && !row.querySelector("th, ins, del")) {
+              row.classList.add("rd-far");
+            }
+          }
+        }
+      }
+      if (!article.querySelector(".rd-gap, .rd-far")) {
+        toggle.closest(".toggle-label").hidden = true;
+        return;
+      }
+      toggle.addEventListener("change", () => setWholeDocument(article, toggle.checked));
+      article.addEventListener("click", (event) => {
+        const gap = event.target.closest(".rd-gap");
+        if (!gap) return;
+        toggle.checked = true;
+        // Unfold at the clicked marker: the block above it stays where it is.
+        setWholeDocument(article, true, { anchor: gap.previousElementSibling });
+      });
+    }
+
+    function setWholeDocument(article, whole, position = readingPosition(article)) {
+      holdInPlace(position?.anchor ?? null, () => article.classList.toggle("rd-show-all", whole), position?.top);
+      renderVisibleMermaid(article);
+    }
+
+    // Where the reviewer is reading in the content diff (if they've scrolled into it):
+    // a block on screen that both views show stays put. If only unchanged text that the
+    // compact view folds away is on screen, its fold marker goes right under the tabs.
+    function readingPosition(article) {
+      const bar = article.closest(".views")?.querySelector(".view-bar");
+      const limit = Math.max(stickyTop(), bar ? bar.getBoundingClientRect().bottom : 0);
+      if (article.getBoundingClientRect().top >= limit) return null;
+      const onScreen = Array.from(article.children).filter((block) => {
+        const rect = block.getBoundingClientRect();
+        return block.getClientRects().length > 0 && rect.bottom > limit && rect.top < window.innerHeight;
+      });
+      const shared = onScreen.find((block) => !block.matches(".rd-gap, .rd-far"));
+      if (shared) return { anchor: shared };
+      const first = onScreen[0];
+      if (first?.matches(".rd-far")) {
+        let gap = first.previousElementSibling;
+        while (gap && !gap.matches(".rd-gap")) gap = gap.previousElementSibling;
+        return gap ? { anchor: gap, top: limit } : null;
+      }
+      return first ? { anchor: first.previousElementSibling } : null;
+    }
+
+    const DIFF_OPTIONS = {
+      drawFileList: false,
+      matching: "words",
+      matchWordsThreshold: 0.25,
+      outputFormat: "line-by-line",
+    };
+
+    async function renderCodeDiff(content, panel) {
+      if (panel.dataset.rendered) return;
+      panel.dataset.rendered = "1";
+
+      const container = panel.querySelector(".diff-merged");
+      const splitContainer = panel.querySelector(".diff2html-split");
+      const toggle = content.querySelector(".diff-split-toggle");
+      const toggleLabel = content.querySelector(".diff-view-toggle");
+      const mergedDiffText = content.querySelector(".diff-source")?.textContent?.trim() || "";
+      const splitDiffText = content.querySelector(".diff-source-split")?.textContent?.trim() || "";
+
+      if (!mergedDiffText && !splitDiffText) {
+        container.innerHTML = '<p class="muted">No net source change.</p>';
+        if (toggleLabel) toggleLabel.hidden = true;
+        return;
       }
 
-      // Rendered diff: compact (changes + context) vs. whole document
-      document.querySelectorAll(".rich-diff").forEach((article) => {
-        const panel = article.closest(".panel");
-        const toggle = panel?.querySelector(".rd-whole-toggle");
-        if (!toggle) return;
-        const hasHidden = article.querySelector(".rd-gap") !== null;
-        if (!hasHidden) {
-          toggle.closest(".toggle-label").style.display = "none";
-          return;
+      container.innerHTML = '<p class="muted">Loading the diff viewer…</p>';
+      let Diff2Html;
+      try {
+        Diff2Html = await loadDiff2Html();
+      } catch (error) {
+        container.innerHTML = '<p class="muted">Couldn\'t load the diff viewer. Switch to another view and back to retry.</p>';
+        delete panel.dataset.rendered;
+        return;
+      }
+
+      // Merged diff: net change from before the first commit to after the last one.
+      container.innerHTML = mergedDiffText ? Diff2Html.html(mergedDiffText, DIFF_OPTIONS)
+        : '<p class="muted">No net source change. Select Per commit to see the individual edits.</p>';
+      container.classList.toggle("d2h-dark-color-scheme", isDark);
+
+      if (!toggle || !toggleLabel || toggleLabel.hidden) return;
+
+      // Each commit's own diff, rendered the first time it's asked for.
+      let splitRendered = false;
+      const showSplit = () => {
+        if (toggle.checked && !splitRendered) {
+          splitContainer.classList.toggle("d2h-dark-color-scheme", isDark);
+          splitContainer.innerHTML = splitDiffText
+            .split(/(?=^diff --git )/m)
+            .filter((diff) => diff.trim())
+            .map((diff) => `<div class="diff-section">${Diff2Html.html(diff, DIFF_OPTIONS)}</div>`)
+            .join("");
+          splitRendered = true;
         }
-        toggle.addEventListener("change", () => {
-          article.classList.toggle("rd-show-all", toggle.checked);
+        container.hidden = toggle.checked;
+        splitContainer.hidden = !toggle.checked;
+      };
+      toggle.addEventListener("change", () => {
+        showSplit();
+        keepViewsInSight(panel.closest(".card"));
+      });
+      showSplit();
+    }
+
+    function renderFinal(panel) {
+      if (panel.dataset.rendered) return;
+      panel.dataset.rendered = "1";
+      const article = panel.querySelector(".js-final-markdown");
+      if (!article) return;
+      fillFromSource(article);
+      article.classList.add("js-rendered-markdown");
+      prepareMermaid(panel);
+    }
+
+    // Each card body switches in place between its views (content diff, code diff,
+    // final content); the tabs stay put and the chosen view starts right below them.
+    let viewIds = 0;
+
+    function initViews(content) {
+      const prefix = `view-${++viewIds}`;
+      const title = content.closest(".card")?.querySelector(".card-title")?.textContent.replace("↗", "").trim();
+      if (title) content.querySelector(".view-tabs")?.setAttribute("aria-label", `Views of ${title}`);
+      content.querySelectorAll(".view-tab").forEach((tab) => {
+        const panel = content.querySelector(`.view-panel[data-view="${tab.dataset.view}"]`);
+        if (!panel) return;
+        tab.id = `${prefix}-${tab.dataset.view}-tab`;
+        panel.id = `${prefix}-${tab.dataset.view}`;
+        tab.setAttribute("aria-controls", panel.id);
+        panel.setAttribute("aria-labelledby", tab.id);
+      });
+      content.querySelector(".js-show-commit-edits")?.addEventListener("click", () => {
+        const toggle = content.querySelector(".diff-split-toggle");
+        toggle.checked = true;
+        showView(content.closest(".card"), "code", { focusTab: true });
+        toggle.dispatchEvent(new Event("change"));
+      });
+    }
+
+    function activeView(card) {
+      return card.querySelector('.view-tab[aria-selected="true"]')?.dataset.view ?? "content";
+    }
+
+    // If the reviewer had scrolled into the card's views, start the (new) view right
+    // under the nav, where the sticky tabs already are; `reveal` also brings views
+    // that are still below the screen into sight, for keyboard shortcuts.
+    function keepViewsInSight(card, { align = true, reveal = false } = {}) {
+      const views = card?.querySelector(".views");
+      if (!views) return;
+      const limit = stickyTop();
+      const top = views.getBoundingClientRect().top;
+      if (align && top < limit) {
+        window.scrollBy(0, top - limit);
+      } else if (reveal && top > window.innerHeight - 120) {
+        window.scrollBy({ top: top - limit - 8, behavior: "smooth" });
+      }
+    }
+
+    async function showView(card, name, { focusTab = false, reveal = false } = {}) {
+      const panel = card.querySelector(`.view-panel[data-view="${name}"]`);
+      if (!panel) return;
+      const changed = activeView(card) !== name;
+      if (changed) {
+        const focused = document.activeElement;
+        card.querySelectorAll(".view-tab").forEach((tab) => {
+          const selected = tab.dataset.view === name;
+          tab.setAttribute("aria-selected", String(selected));
+          tab.tabIndex = selected ? 0 : -1;
         });
-        article.addEventListener("click", (event) => {
-          if (event.target.closest(".rd-gap")) {
-            toggle.checked = true;
-            toggle.dispatchEvent(new Event("change"));
+        card.querySelectorAll(".view-panel, .view-tools").forEach((element) => {
+          element.hidden = element.dataset.view !== name;
+        });
+        // Keep focus in the switcher instead of losing it inside a view that was just hidden.
+        const focusLost = focused && card.contains(focused)
+          && (focused.closest("[hidden]") || focused.closest(".view-tabs"));
+        if (focusTab || focusLost) {
+          card.querySelector(`.view-tab[data-view="${name}"]`)?.focus({ preventScroll: true });
+        }
+      }
+      keepViewsInSight(card, { align: changed, reveal });
+      if (name === "code") {
+        await renderCodeDiff(card.querySelector(".card-content"), panel);
+      } else if (name === "final") {
+        renderFinal(panel);
+      } else {
+        renderVisibleMermaid(panel);
+      }
+    }
+
+    // c / f: open that view, or go back to the content diff if it's already open.
+    function toggleView(card, name) {
+      return showView(card, activeView(card) === name ? "content" : name, { reveal: true });
+    }
+
+    function initCardContent(content) {
+      content.querySelectorAll(".js-rendered-markdown").forEach(fillFromSource);
+      initViews(content);
+      prepareMermaid(content);
+      initRichDiff(content);
+    }
+
+    // Card bodies are fetched lazily, a couple at a time, so the page stays light
+    // and summary requests don't starve them of browser connections.
+    const MAX_CARD_LOADS = 3;
+    const cardLoads = new Map();
+    const loadQueue = [];
+    let activeLoads = 0;
+
+    function loadCard(card, { priority = false } = {}) {
+      const content = card.querySelector(".card-content");
+      if (!content?.dataset.cardUrl) return Promise.resolve();
+      let entry = cardLoads.get(card);
+      if (!entry) {
+        entry = { card, content };
+        entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
+        cardLoads.set(card, entry);
+        priority ? loadQueue.unshift(entry) : loadQueue.push(entry);
+        pumpLoadQueue();
+      } else if (priority && !entry.started) {
+        const index = loadQueue.indexOf(entry);
+        if (index > 0) {
+          loadQueue.splice(index, 1);
+          loadQueue.unshift(entry);
+        }
+      }
+      return entry.promise;
+    }
+
+    function pumpLoadQueue() {
+      while (activeLoads < MAX_CARD_LOADS && loadQueue.length > 0) {
+        const entry = loadQueue.shift();
+        entry.started = true;
+        activeLoads++;
+        fetch(entry.content.dataset.cardUrl)
+          .then((response) => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.text();
+          })
+          .then((html) => {
+            entry.content.innerHTML = html;
+            initCardContent(entry.content);
+          })
+          .catch((error) => {
+            console.error("Failed to load card", error);
+            entry.content.innerHTML = '<p class="card-loading">Failed to load changes. Reload the page to retry.</p>';
+          })
+          .finally(() => {
+            delete entry.content.dataset.cardUrl;
+            activeLoads--;
+            entry.resolve();
+            onCardLoaded(entry.card);
+            queueSummary(entry.card);
+            pumpLoadQueue();
+          });
+      }
+    }
+
+    // Copilot summaries are slow; run few at once so they never block card loads
+    // (browsers allow only ~6 connections per host).
+    const MAX_SUMMARY_LOADS = 2;
+    const summaryQueue = [];
+    let activeSummaries = 0;
+
+    function queueSummary(card) {
+      const placeholder = card.querySelector(".summary-placeholder[data-summary-url]");
+      if (!placeholder || placeholder.dataset.queued) return;
+      placeholder.dataset.queued = "1";
+      summaryQueue.push(placeholder);
+      pumpSummaryQueue();
+    }
+
+    function pumpSummaryQueue() {
+      while (activeSummaries < MAX_SUMMARY_LOADS && summaryQueue.length > 0) {
+        const placeholder = summaryQueue.shift();
+        activeSummaries++;
+        fetch(placeholder.dataset.summaryUrl)
+          .then((response) => response.text())
+          .then((html) => { placeholder.innerHTML = html; })
+          .catch((error) => { placeholder.textContent = `Error: ${error}`; })
+          .finally(() => {
+            activeSummaries--;
+            pumpSummaryQueue();
+          });
+      }
+    }
+
+    let onCardLoaded = () => {};
+
+    document.addEventListener("DOMContentLoaded", () => {
+      const lazyObserver = new IntersectionObserver((observed) => {
+        observed.forEach((item) => {
+          if (item.isIntersecting) {
+            lazyObserver.unobserve(item.target);
+            loadCard(item.target.closest(".card"));
           }
         });
+      }, { rootMargin: "1200px 0px" });
+      document.querySelectorAll(".card-content[data-card-url]").forEach((content) => {
+        lazyObserver.observe(content);
       });
 
-      // Initialize diff2html for each card
-      document.querySelectorAll(".diff2html.diff-merged").forEach((container) => {
-        const card = container.closest(".card");
-        if (!card) return;
-        
-        const source = card.querySelector(".diff-source");
-        const splitSource = card.querySelector(".diff-source-split");
-        const splitContainer = card.querySelector(".diff2html-split");
-        const toggle = card.querySelector(".diff-split-toggle");
-        const toggleWrapper = card.querySelector(".diff-view-toggle");
-        
-        const mergedDiffText = source?.textContent?.trim() || "";
-        const splitDiffText = splitSource?.textContent?.trim() || mergedDiffText;
-        
-        if (!mergedDiffText && !splitDiffText) {
-          container.innerHTML = "<p>No diff available.</p>";
-          if (toggleWrapper) toggleWrapper.style.display = "none";
-          return;
-        }
-        
-        const diffOptions = {
-          drawFileList: false,
-          matching: "words",
-          matchWordsThreshold: 0.25,
-          outputFormat: "line-by-line",
-        };
-        const isDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-        
-        // Render merged diff (net changes from base to head)
-        container.innerHTML = Diff2Html.html(mergedDiffText || splitDiffText, diffOptions);
-        container.classList.toggle("d2h-dark-color-scheme", isDark);
-        
-        // Count diffs in split view to decide if toggle is needed
-        const diffCount = (splitDiffText.match(/^diff --git /gm) || []).length;
-        if (diffCount <= 1) {
-          if (toggleWrapper) toggleWrapper.style.display = "none";
-          return;
-        }
-        
-        // Render split diffs (individual commit patches)
-        if (splitContainer) {
-          splitContainer.classList.toggle("d2h-dark-color-scheme", isDark);
-          const diffs = splitDiffText.split(/(?=^diff --git )/m).filter(d => d.trim());
-          splitContainer.innerHTML = diffs
-            .map(diff => `<div class="diff-section">${Diff2Html.html(diff, diffOptions)}</div>`)
-            .join('');
-        }
-        
-        // Toggle between merged and split views
-        toggle?.addEventListener("change", () => {
-          container.hidden = toggle.checked;
-          splitContainer.hidden = !toggle.checked;
-        });
-      });
-
-      // Card navigation
-      const cards = Array.from(document.querySelectorAll(".card"));
+      // Card navigation. Cards may be regrouped into topics later, so this list is rebuilt then.
+      const changeList = document.getElementById("change-list");
+      let cards = Array.from(document.querySelectorAll(".card"));
       const totalCards = document.getElementById("total-cards");
       const currentCardEl = document.getElementById("current-card");
+      const currentTopicEl = document.getElementById("current-topic");
       const cardNav = document.getElementById("card-nav");
       let currentIndex = 0;
       let hasSelection = true; // Start with first card selected
+      let userMoved = false; // Set once the reviewer navigates; topics then wait for a click
 
       if (cards.length === 0) {
         cardNav.style.display = "none";
         return;
       }
 
+      // The card view tabs stick right under the nav, whose height changes as it wraps.
+      const syncNavHeight = () => {
+        document.documentElement.style.setProperty("--nav-height", `${cardNav.offsetHeight}px`);
+      };
+      syncNavHeight();
+      new ResizeObserver(syncNavHeight).observe(cardNav);
+
       totalCards.textContent = cards.length;
       updateCurrentCard();
 
+      function topicOf(card) {
+        return card?.closest("details.topic") ?? null;
+      }
+
+      // Cards inside a collapsed topic are skipped by j/k.
+      function isReachable(card) {
+        const topic = topicOf(card);
+        return !topic || topic.open;
+      }
+
+      function navHeight() {
+        return cardNav ? cardNav.offsetHeight : 0;
+      }
+
       function getCardIndexFromScroll() {
-        const navHeight = cardNav ? cardNav.offsetHeight : 0;
-        const scrollTop = window.scrollY + navHeight;
-        
-        let index = 0;
+        const top = navHeight() + 1;
+        let index = -1;
         for (let i = 0; i < cards.length; i++) {
-          const cardTop = cards[i].offsetTop;
-          if (scrollTop >= cardTop) {
+          if (!isReachable(cards[i])) continue;
+          if (index === -1 || cards[i].getBoundingClientRect().top <= top) {
             index = i;
           } else {
             break;
           }
         }
-        return index;
+        return Math.max(index, 0);
       }
 
       function updateCurrentCard() {
-        if (hasSelection) {
-          currentCardEl.textContent = currentIndex + 1;
-        } else {
-          currentCardEl.textContent = "-";
-        }
-        cards.forEach((c, i) => c.classList.toggle("card-active", hasSelection && i === currentIndex));
+        currentCardEl.textContent = hasSelection ? currentIndex + 1 : "-";
+        document.querySelector(".card.card-active")?.classList.remove("card-active");
+        if (hasSelection) cards[currentIndex]?.classList.add("card-active");
+
+        const title = hasSelection
+          ? topicOf(cards[currentIndex])?.querySelector(".topic-title")?.textContent.trim()
+          : "";
+        currentTopicEl.hidden = !title;
+        currentTopicEl.textContent = title ? `▤ ${title}` : "";
+        currentTopicEl.title = title ? `Topic: ${title} (Shift+J / Shift+K to jump between topics)` : "";
       }
 
       function ensureSelection() {
@@ -207,33 +559,114 @@
         }
       }
 
-      function scrollToCard(index) {
+      function scrollWindowTo(element, edge = "top") {
+        const rect = element.getBoundingClientRect();
+        const offset = edge === "end" ? rect.bottom - window.innerHeight + 8 : rect.top - navHeight() - 8;
+        const behavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth";
+        window.scrollTo({ top: window.scrollY + offset, behavior });
+      }
+
+      let lastNavigation = 0;
+      let scrollTarget = null;
+      let scrollEdge = "top";
+      let lastReachable = cards.findLast(isReachable);
+
+      function updateLastReachable() {
+        const last = cards.findLast(isReachable);
+        if (last === lastReachable) return;
+        const oldButton = lastReachable?.querySelector('[data-item-jump="next"]');
+        const newButton = last?.querySelector('[data-item-jump="next"]');
+        if (oldButton) oldButton.disabled = false;
+        if (newButton) newButton.disabled = true;
+        lastReachable = last;
+      }
+
+      // Scrolling into another item doesn't require clicking it first. During a
+      // smooth jump, repeated shortcuts continue from the intended destination.
+      function readingIndex() {
+        if (hasSelection && isReachable(cards[currentIndex])) {
+          if (scrollTarget && Date.now() - lastNavigation < 1500) return currentIndex;
+          const rect = cards[currentIndex].getBoundingClientRect();
+          if (rect.bottom > navHeight() + 8 && rect.top < window.innerHeight) return currentIndex;
+        }
+        return cards.findIndex(card => isReachable(card) && card.getBoundingClientRect().bottom > navHeight() + 8);
+      }
+
+      for (const event of ["wheel", "touchstart", "pointerdown"]) {
+        window.addEventListener(event, () => { scrollTarget = null; }, { passive: true });
+      }
+
+      function scrollToCard(index, { alignTo, edge = "top" } = {}) {
         if (index < 0 || index >= cards.length) return;
+        const card = cards[index];
+        userMoved = true;
         hasSelection = true;
         currentIndex = index;
+        const topic = topicOf(card);
+        if (topic && !topic.open) topic.open = true;
+        if (!card.open) card.open = true;
         updateCurrentCard();
-        // Scroll with offset to account for sticky card-nav
-        const navHeight = cardNav ? cardNav.offsetHeight : 0;
-        const cardTop = cards[index].getBoundingClientRect().top + window.scrollY;
-        window.scrollTo({ top: cardTop - navHeight - 8, behavior: 'smooth' });
-        // Ensure card is expanded when navigating to it
-        if (!cards[index].open) {
-          cards[index].open = true;
+        // Focus left on another card or topic header would make Enter/Space act there.
+        const focused = document.activeElement;
+        if (focused && changeList?.contains(focused) && !card.contains(focused)) {
+          card.querySelector(".card-summary")?.focus({ preventScroll: true });
+        }
+        loadCard(card, { priority: true });
+        lastNavigation = Date.now();
+        scrollTarget = alignTo || card;
+        scrollEdge = edge;
+        scrollWindowTo(scrollTarget, edge);
+        // Prefetch the cards the reviewer is most likely to visit next.
+        for (const next of [index + 1, index + 2, index - 1]) {
+          if (cards[next]?.open && isReachable(cards[next])) loadCard(cards[next]);
         }
       }
 
-      function nextCard() {
-        ensureSelection();
-        if (currentIndex < cards.length - 1) {
-          scrollToCard(currentIndex + 1);
+      // Content arriving above the target during a scroll shifts it; re-aim.
+      onCardLoaded = (card) => {
+        const next = card.querySelector('[data-item-jump="next"]');
+        if (next) next.disabled = card === lastReachable;
+        if (!hasSelection || !scrollTarget) return;
+        if (scrollEdge === "end" && scrollTarget === card) {
+          scrollWindowTo(card, "end"); // Its placeholder was shorter than the loaded diff.
+          return;
         }
+        if (Date.now() - lastNavigation > 1500) return;
+        const index = cards.indexOf(card);
+        if (index !== -1 && index < currentIndex) {
+          scrollWindowTo(scrollTarget, scrollEdge);
+        }
+      };
+
+      function nextCard() {
+        jumpFromItem(readingIndex(), "next");
       }
 
       function prevCard() {
-        ensureSelection();
-        if (currentIndex > 0) {
-          scrollToCard(currentIndex - 1);
+        for (let i = readingIndex() - 1; i >= 0; i--) {
+          if (isReachable(cards[i])) return scrollToCard(i);
         }
+      }
+
+      function jumpFromItem(index, action) {
+        if (index < 0) return;
+        if (action !== "next") return scrollToCard(index, { edge: action });
+        for (let i = index + 1; i < cards.length; i++) {
+          if (isReachable(cards[i])) return scrollToCard(i);
+        }
+      }
+
+      function topicSections() {
+        return Array.from(changeList?.querySelectorAll(":scope > details.topic") ?? []);
+      }
+
+      function jumpTopic(direction) {
+        const topics = topicSections();
+        if (topics.length === 0) return;
+        ensureSelection();
+        const target = topics[topics.indexOf(topicOf(cards[currentIndex])) + direction];
+        const first = target?.querySelector(".card");
+        if (first) scrollToCard(cards.indexOf(first), { alignTo: target });
       }
 
       function deselectCard() {
@@ -241,80 +674,275 @@
         updateCurrentCard();
       }
 
+      function currentCard() {
+        ensureSelection();
+        return cards[currentIndex];
+      }
+
+      // Runs once the current card's body has loaded (loading it first if needed).
+      function withCurrentCardBody(action) {
+        const card = currentCard();
+        if (!card) return;
+        userMoved = true;
+        card.open = true;
+        loadCard(card, { priority: true }).then(() => action(card));
+      }
+
+      async function toggleSplitDiff(card) {
+        await showView(card, "code", { reveal: true });
+        const label = card.querySelector(".diff-view-toggle");
+        const toggle = label?.querySelector(".diff-split-toggle");
+        if (toggle && !label.hidden) {
+          toggle.checked = !toggle.checked;
+          toggle.dispatchEvent(new Event("change"));
+        }
+      }
+
+      async function toggleWholeDocument(card) {
+        await showView(card, "content", { reveal: true });
+        const toggle = card.querySelector(".rd-whole-toggle");
+        if (toggle && !toggle.closest(".toggle-label").hidden) {
+          toggle.checked = !toggle.checked;
+          toggle.dispatchEvent(new Event("change"));
+        }
+      }
+
+      const topicKey = (topic) => topic.querySelector(".topic-title")?.textContent.trim() ?? "";
+
+      // Swaps the plain list (or older topics) for topic sections, moving the existing
+      // card elements (with whatever they already loaded) into the sections' slots.
+      function applyTopics(html, { keepSelection }) {
+        const holder = document.createElement("div");
+        holder.innerHTML = html;
+        const byId = new Map(cards.map((card) => [card.dataset.groupId, card]));
+        holder.querySelectorAll("[data-card-slot]").forEach((slot) => {
+          const card = byId.get(slot.dataset.cardSlot);
+          byId.delete(slot.dataset.cardSlot);
+          card ? slot.replaceWith(card) : slot.remove();
+        });
+        // Topics the reviewer collapsed stay collapsed when the grouping is refreshed.
+        const collapsed = new Set(topicSections().filter((topic) => !topic.open).map(topicKey));
+        holder.querySelectorAll("details.topic").forEach((topic) => {
+          if (!topic.querySelector(".card")) topic.remove();
+          else if (collapsed.has(topicKey(topic))) topic.open = false;
+        });
+        const selected = cards[currentIndex];
+        // Cards the topics don't mention (e.g. new commits since the page loaded) stay at the end.
+        changeList.replaceChildren(...holder.childNodes, ...byId.values());
+        cards = Array.from(changeList.querySelectorAll(".card"));
+        updateLastReachable();
+        currentIndex = keepSelection ? Math.max(0, cards.indexOf(selected)) : 0;
+        updateCurrentCard();
+        updateBulkButtons();
+        if (keepSelection && hasSelection) scrollWindowTo(cards[currentIndex]);
+      }
+
+      const topicsStatus = document.getElementById("topics-status");
+      if (topicsStatus && changeList) {
+        fetch(topicsStatus.dataset.topicsUrl)
+          .then((response) => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.text();
+          })
+          .then((html) => {
+            if (!html.trim()) {
+              topicsStatus.remove();
+              return;
+            }
+            // Don't reshuffle the page under a reviewer who has already started.
+            if (!userMoved && window.scrollY < 300) {
+              applyTopics(html, { keepSelection: false });
+              topicsStatus.remove();
+              return;
+            }
+            topicsStatus.replaceChildren();
+            const apply = document.createElement("button");
+            apply.type = "button";
+            apply.className = "chip chip-accent";
+            apply.textContent = "Group by topic";
+            apply.title = "Topic grouping is ready";
+            apply.addEventListener("click", () => {
+              applyTopics(html, { keepSelection: true });
+              topicsStatus.remove();
+            });
+            topicsStatus.append(apply);
+          })
+          .catch((error) => {
+            console.error("Topic grouping failed", error);
+            topicsStatus.textContent = "Topic grouping failed";
+            setTimeout(() => topicsStatus.remove(), 8000);
+          });
+      }
+
       document.getElementById("next-card").addEventListener("click", nextCard);
       document.getElementById("prev-card").addEventListener("click", prevCard);
-      
-      document.getElementById("collapse-all").addEventListener("click", () => {
-        cards.forEach(card => card.open = false);
-      });
-      
-      document.getElementById("expand-all").addEventListener("click", () => {
-        cards.forEach(card => card.open = true);
-      });
 
-      // Click outside cards to deselect, click on card to select it
+      const collapseAllButton = document.getElementById("collapse-all");
+      const expandAllButton = document.getElementById("expand-all");
+
+      // Grouped lists fold whole topics and leave each card as the reviewer set it;
+      // the chronological list folds the cards themselves.
+      function updateBulkButtons() {
+        const grouped = topicSections().length > 0;
+        collapseAllButton.textContent = grouped ? "Collapse Topics" : "Collapse All";
+        collapseAllButton.title = grouped
+          ? "Collapse every topic (cards inside keep their own state)"
+          : "Collapse all cards";
+        expandAllButton.textContent = grouped ? "Expand Topics" : "Expand All";
+        expandAllButton.title = grouped
+          ? "Expand every topic (cards inside keep their own state)"
+          : "Expand all cards";
+      }
+
+      function setAllOpen(open) {
+        const topics = topicSections();
+        const items = topics.length > 0 ? topics : cards;
+        const limit = navHeight();
+        // Keep whatever is at the top of the screen in place rather than jumping.
+        const anchor = items.find((item) => item.getBoundingClientRect().bottom > limit) ?? null;
+        userMoved = true;
+        holdInPlace(anchor, () => items.forEach((item) => { item.open = open; }));
+        const top = anchor?.getBoundingClientRect().top;
+        if (top !== undefined && top < limit) window.scrollBy(0, top - limit - 8);
+      }
+
+      updateBulkButtons();
+      collapseAllButton.addEventListener("click", () => setAllOpen(false));
+      expandAllButton.addEventListener("click", () => setAllOpen(true));
+
+      // Collapsing a topic deselects a card inside it so j/k continue from what's visible.
+      changeList?.addEventListener("toggle", (event) => {
+        const target = event.target;
+        if (target.matches?.("details.topic")) updateLastReachable();
+        if (target.open) {
+          if (target.matches?.(".card, details.topic")) renderVisibleMermaid(target);
+          return;
+        }
+        if (!target.matches?.("details.topic")) return;
+        if (hasSelection && topicOf(cards[currentIndex]) === target) deselectCard();
+      }, true);
+
       document.addEventListener("click", (e) => {
+        // Elements removed while handling the click (e.g. the "Group by topic" button) aren't outside clicks.
+        if (!e.target.isConnected) return;
+        const tab = e.target.closest(".view-tab");
         const clickedCard = e.target.closest(".card");
-        const clickedNav = e.target.closest(".card-nav");
-        const clickedHeader = e.target.closest(".header");
+        const jump = e.target.closest("[data-item-jump]");
+        if (jump && clickedCard) {
+          jumpFromItem(cards.indexOf(clickedCard), jump.dataset.itemJump);
+          return;
+        }
+        if (tab && clickedCard) showView(clickedCard, tab.dataset.view);
+        // Click outside cards to deselect, click on card to select it
         if (clickedCard) {
-          const clickedIndex = cards.indexOf(clickedCard);
-          if (clickedIndex !== -1) {
-            hasSelection = true;
-            currentIndex = clickedIndex;
-            updateCurrentCard();
-          }
-        } else if (!clickedNav && !clickedHeader) {
+          selectCard(clickedCard);
+        } else if (!e.target.closest(".card-nav, .header, .topic-header")) {
           deselectCard();
         }
       });
 
+      function selectCard(card) {
+        const index = cards.indexOf(card);
+        if (index === -1) return;
+        userMoved = true;
+        hasSelection = true;
+        currentIndex = index;
+        updateCurrentCard();
+      }
+
+      // Focus moving into a card (Tab, or a click) makes it the current card, so
+      // Enter/Space and the view shortcuts act on the card the reviewer is in.
+      changeList?.addEventListener("focusin", (e) => {
+        const card = e.target.closest(".card");
+        if (card && !(hasSelection && cards[currentIndex] === card)) selectCard(card);
+      });
+
+      // Tabs of a card's view switcher: arrow keys move between them.
+      function moveViewTab(tab, key) {
+        const card = tab.closest(".card");
+        const tabs = Array.from(card.querySelectorAll(".view-tab"));
+        const index = tabs.indexOf(tab);
+        const next = key === "Home" ? 0
+          : key === "End" ? tabs.length - 1
+          : (index + (key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        showView(card, tabs[next].dataset.view, { focusTab: true });
+      }
+
       // Keyboard navigation
       document.addEventListener("keydown", (e) => {
-        // Skip if user is typing in an input
-        if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
-        
-        if (e.key === "PageDown" || e.key === "j") {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.target.closest?.("input:not([type='checkbox']), textarea, select, [contenteditable='true']")) return;
+        // Focused buttons, links, checkboxes and topic (or other non-card) headers keep
+        // their own Enter/Space; on a card header those keys act on the current card below.
+        if ((e.key === "Enter" || e.key === " ")
+            && e.target.closest?.("button, a, input, summary:not(.card-summary)")) return;
+        if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key) && e.target.closest?.(".view-tab")) {
           e.preventDefault();
-          nextCard();
-        } else if (e.key === "PageUp" || e.key === "k") {
-          e.preventDefault();
-          prevCard();
-        } else if (e.key === "Enter") {
-          // Toggle current card
-          ensureSelection();
-          if (cards[currentIndex]) {
+          moveViewTab(e.target.closest(".view-tab"), e.key);
+          return;
+        }
+
+        // Lowercased so Caps Lock doesn't matter; Shift is checked explicitly.
+        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        switch (key) {
+          case "t":
+          case "e":
             e.preventDefault();
-            cards[currentIndex].open = !cards[currentIndex].open;
-          }
-        } else if (e.key === " ") {
-          // Toggle current card and go to next
-          ensureSelection();
-          if (cards[currentIndex]) {
+            jumpFromItem(readingIndex(), key === "t" ? "top" : "end");
+            break;
+          case "PageDown":
             e.preventDefault();
-            cards[currentIndex].open = !cards[currentIndex].open;
             nextCard();
-          }
-        } else if (e.key === "w" || e.key === "W") {
-          // Toggle whole document / changes only in the rendered diff
-          ensureSelection();
-          const toggle = cards[currentIndex]?.querySelector(".rd-whole-toggle");
-          if (toggle && toggle.closest(".toggle-label").style.display !== "none") {
+            break;
+          case "PageUp":
             e.preventDefault();
-            toggle.checked = !toggle.checked;
-            toggle.dispatchEvent(new Event("change"));
-          }
-        } else if (e.key === "d" || e.key === "D") {
-          // Toggle merged/separate diffs for current card
-          ensureSelection();
-          if (cards[currentIndex]) {
-            const toggle = cards[currentIndex].querySelector(".diff-split-toggle");
-            if (toggle) {
+            prevCard();
+            break;
+          case "j":
+            e.preventDefault();
+            e.shiftKey ? jumpTopic(1) : nextCard();
+            break;
+          case "k":
+            e.preventDefault();
+            e.shiftKey ? jumpTopic(-1) : prevCard();
+            break;
+          case "Enter": {
+            // Toggle current card
+            const card = currentCard();
+            if (card) {
               e.preventDefault();
-              toggle.checked = !toggle.checked;
-              toggle.dispatchEvent(new Event("change"));
+              card.open = !card.open;
             }
+            break;
           }
+          case " ": {
+            // Toggle current card and go to next
+            const card = currentCard();
+            if (card) {
+              e.preventDefault();
+              card.open = !card.open;
+              jumpFromItem(cards.indexOf(card), "next");
+            }
+            break;
+          }
+          case "w":
+            // Whole document / changed parts only in the content diff
+            e.preventDefault();
+            withCurrentCardBody(toggleWholeDocument);
+            break;
+          case "c":
+            e.preventDefault();
+            withCurrentCardBody((card) => toggleView(card, "code"));
+            break;
+          case "f":
+            e.preventDefault();
+            withCurrentCardBody((card) => toggleView(card, "final"));
+            break;
+          case "d":
+            // Merged / per-commit code diff (opens the code diff if needed)
+            e.preventDefault();
+            withCurrentCardBody(toggleSplitDiff);
+            break;
         }
       });
     });

@@ -1,0 +1,40 @@
+{#- Rendered with full cards on the page and with card slots in /topics, so it only uses section fields and change.group. #}
+{% set card_count = section.cards|length %}
+{% set authors = section.authors or [] %}
+{% set ns = namespace(commits=0, newest=none) %}
+{% for change in section.cards %}
+  {% set ns.commits = ns.commits + change.group.commits|length %}
+  {% if ns.newest is none or change.group.newest_date > ns.newest %}{% set ns.newest = change.group.newest_date %}{% endif %}
+{% endfor %}
+<details class="topic" open>
+  <summary class="topic-header">
+    <span class="collapse-indicator" aria-hidden="true"></span>
+    <h2 class="topic-title">{{ section.title }}</h2>
+    <span class="topic-meta">
+      <span class="topic-stat"><strong>{{ card_count }}</strong> change{% if card_count != 1 %}s{% endif %}</span>
+      {% if ns.commits > card_count %}
+        <span class="topic-stat"><strong>{{ ns.commits }}</strong> commits</span>
+      {% endif %}
+      {% if authors %}
+        <span class="topic-stat"{% if authors|length > 3 %} title="{{ authors|join(', ') }}"{% endif %}>
+          {{- authors[:3]|join(", ") }}{% if authors|length > 3 %} +{{ authors|length - 3 }}{% endif -%}
+        </span>
+      {% endif %}
+      {% if ns.newest %}
+        <span class="topic-stat">latest <time datetime="{{ ns.newest.isoformat() }}">{{ ns.newest.strftime('%Y-%m-%d') }}</time></span>
+      {% endif %}
+    </span>
+    {% if section.summary %}
+      <span class="topic-summary">{{ section.summary | trim | summary_html }}</span>
+    {% endif %}
+  </summary>
+  <div class="topic-cards">
+    {% for change in section.cards %}
+      {% if slots %}
+        <div data-card-slot="{{ change.group.group_id }}"></div>
+      {% else %}
+        {% include "change_card.html" %}
+      {% endif %}
+    {% endfor %}
+  </div>
+</details>
